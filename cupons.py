@@ -164,6 +164,52 @@ def carregar_memoria():
     return memoria
 
 
+ARQUIVO_CUPONS_RECENTES = "cupons_recentes.json"
+
+
+def carregar_cupons_recentes():
+    """Carrega os cupons recentes com dados completos (código, loja, descrição, data)."""
+    if not os.path.exists(ARQUIVO_CUPONS_RECENTES):
+        return []
+    try:
+        with open(ARQUIVO_CUPONS_RECENTES, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []
+
+
+def salvar_cupons_recentes(lista_novos):
+    """Guarda os cupons recentes mantendo histórico detalhado dos últimos 3 dias."""
+    if not lista_novos:
+        return
+    existentes = carregar_cupons_recentes()
+    cods_existentes = {c["codigo"] for c in existentes}
+
+    for item in lista_novos:
+        if item["codigo"] not in cods_existentes:
+            existentes.append(item)
+            cods_existentes.add(item["codigo"])
+
+    agora = datetime.now(timezone.utc)
+    limite = agora - timedelta(days=3)
+    filtrados = []
+    for c in existentes[-400:]:
+        try:
+            d = datetime.fromisoformat(c.get("data", agora.isoformat()))
+            if d.tzinfo is None:
+                d = d.replace(tzinfo=timezone.utc)
+            if d >= limite:
+                filtrados.append(c)
+        except Exception:
+            filtrados.append(c)
+
+    try:
+        with open(ARQUIVO_CUPONS_RECENTES, "w", encoding="utf-8") as f:
+            json.dump(filtrados, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        registrar_log(f"Erro ao salvar cupons_recentes.json: {e}")
+
+
 def salvar_memoria(memoria_dict):
     """Salva a memória com data de registro para manter rotatividade de cupons."""
     itens = list(memoria_dict.items())[-1000:]
@@ -214,33 +260,7 @@ def enviar_telegram(chat_id, texto, botoes=None, silencioso=False):
         registrar_log(f"❌ Exceção ao enviar Telegram para {chat_id}: {e}")
         return False
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": texto,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-        "disable_notification": silencioso,
-    }
 
-    if botoes:
-        payload["reply_markup"] = {"inline_keyboard": botoes}
-
-    try:
-        r = requests.post(url, json=payload, timeout=10)
-        if not r.ok:
-            # Se a formatação HTML falhou (erro 400 do Telegram), tenta reenviar como texto puro
-            if "parse_mode" in payload:
-                payload.pop("parse_mode", None)
-                r_fallback = requests.post(url, json=payload, timeout=10)
-                if r_fallback.ok:
-                    return True
-            print(f"Erro ao enviar Telegram: {r.status_code} - {r.text}")
-            return False
-        return True
-    except Exception as e:
-        print(f"Exceção no envio: {e}")
-        return False
 
 
 def normalizar_nome_loja(texto):
@@ -745,6 +765,7 @@ def _executar_varredura_interna(ignorar_horario=False, chat_resposta=None):
     ]
 
     novos_por_loja = {loja: {} for loja in lojas_ativas}
+    cupons_para_salvar = []
 
     for c in coletas:
         for loja in lojas_ativas:
@@ -811,6 +832,13 @@ def _executar_varredura_interna(ignorar_horario=False, chat_resposta=None):
             if sucesso:
                 for item in lote:
                     memoria_cupons[item["codigo"]] = agora_iso
+                    cupons_para_salvar.append({
+                        "codigo": item["codigo"],
+                        "loja": loja,
+                        "descricao": item.get("descricao", ""),
+                        "origem": item.get("origem", ""),
+                        "data": agora_iso,
+                    })
             else:
                 registrar_log(f"⚠️ Falha no envio do lote {num_lote} de {loja} para {destino_cupons}.")
 
@@ -818,6 +846,11 @@ def _executar_varredura_interna(ignorar_horario=False, chat_resposta=None):
             time.sleep(0.5)
 
     salvar_memoria(memoria_cupons)
+    if cupons_para_salvar:
+        salvar_cupons_recentes(cupons_para_salvar)
+
+    import gc
+    gc.collect()
 
     if chat_resposta and str(chat_resposta) != str(destino_cupons):
         enviar_telegram(

@@ -141,6 +141,28 @@ class HealthHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"status": "Memoria de cupons limpa com sucesso!"}')
             return
 
+        if self.path == "/diagnostico":
+            self.send_response(200)
+            self.send_header("Content-type", "application/json; charset=utf-8")
+            self.end_headers()
+            mem_mb = 0
+            try:
+                import resource
+                mem_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                mem_mb = mem_kb / 1024 if os.name != "nt" else mem_kb / (1024 * 1024)
+            except Exception:
+                pass
+
+            recentes = cupons.carregar_cupons_recentes()
+            info = {
+                "memoria_ram_mb": round(mem_mb, 2),
+                "total_cupons_recentes": len(recentes),
+                "ultimos_cupons": recentes[-10:],
+                "logs": list(LOGS_RECENTES),
+            }
+            self.wfile.write(json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8"))
+            return
+
         if self.path == "/test-ia":
             self.send_response(200)
             self.send_header("Content-type", "application/json; charset=utf-8")
@@ -293,6 +315,31 @@ def tentar_executar_comando_rapido(texto, config, target_chat_id=None):
         cupons.salvar_memoria({})
         return "🧹 <b>Histórico de cupons limpo com sucesso!</b>\nTodos os cupons válidos voltarão a ser enviados."
 
+    # 5. Listar cupons recentes: "liste os cupons de hoje", "quais cupons do mercado livre foram enviados hoje"
+    m_listar = re.search(
+        r"^(?:por\s+favor\s+)?(?:list(?:e|ar)|quais|ver|mostr(?:e|ar))\s+(?:todos\s+os\s+)?cupons(?:\s+(?:do|da|de|no|na))?\s*(shopee|ml|mercado\s*livre|amazon|aliexpress|ali)?",
+        texto_lower,
+    )
+    if m_listar:
+        termo_loja = m_listar.group(1)
+        loja_alvo = cupons.normalizar_nome_loja(termo_loja) if termo_loja else None
+        recentes = cupons.carregar_cupons_recentes()
+        if loja_alvo:
+            recentes = [c for c in recentes if c.get("loja") == loja_alvo]
+
+        if not recentes:
+            loja_str = f" da <b>{loja_alvo}</b>" if loja_alvo else ""
+            return f"ℹ️ Nenhum cupom{loja_str} foi registrado hoje ainda. Envie <i>'busca cupons agora'</i> para forçar uma nova varredura!"
+
+        linhas = [f"🎟️ <b>Cupons recentes{f' - {loja_alvo}' if loja_alvo else ''} ({len(recentes[-12:])}):</b>\n"]
+        for c in recentes[-12:]:
+            loja_nome = c.get("loja", "")
+            cod = c.get("codigo", "")
+            desc = c.get("descricao", "")
+            linhas.append(f"• <b>[{loja_nome}]</b> <code>{cod}</code> {f'— <i>{desc}</i>' if desc else ''}")
+        linhas.append("\n<i>Toque no código para copiar! Para abrir diretamente com desconto, veja o canal Meus Cupons.</i>")
+        return "\n".join(linhas)
+
     return None
 
 
@@ -382,6 +429,9 @@ def consultar_ia(pergunta, config):
     lojas_desativadas = ", ".join([l for l in lojas_todas if l not in config.get("lojas_ativas", [])])
     canais_ativos = ", ".join([f"@{c}" for c in config.get("canais_ativos", [])])
     canal_destino = config.get("canal_cupons_id", "Não configurado")
+    recentes_lista = cupons.carregar_cupons_recentes()
+    resumo_c = [f"• [{c.get('loja')}] {c.get('codigo')}: {c.get('descricao')}" for c in recentes_lista[-25:]]
+    cupons_txt = "\n".join(resumo_c) if resumo_c else "Nenhum cupom recente registrado ainda."
 
     prompt_sistema = (
         "Você é o assistente inteligente e administrador do BOT_ROD, o robô caçador de cupons do Rodrigo.\n"
