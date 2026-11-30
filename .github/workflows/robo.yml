@@ -1,9 +1,6 @@
-name: Caçador de Cupons
+name: Caçador de Cupons (Manual)
 
 on:
-  schedule:
-    # Dispara a cada 20 minutos (minutos 7, 27 e 47 para fugir do congestionamento dos minutos cheios)
-    - cron: '7,27,47 * * * *'
   workflow_dispatch:
 
 concurrency:
