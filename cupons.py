@@ -210,6 +210,24 @@ def salvar_cupons_recentes(lista_novos):
         registrar_log(f"Erro ao salvar cupons_recentes.json: {e}")
 
 
+def remover_cupons_expirados_recentes(codigos_expirados):
+    """Remove de cupons_recentes.json códigos que expiraram ou esgotaram ao longo do dia."""
+    if not codigos_expirados:
+        return
+    existentes = carregar_cupons_recentes()
+    if not existentes:
+        return
+    exp_upper = {c.strip().upper() for c in codigos_expirados if c}
+    filtrados = [c for c in existentes if c.get("codigo", "").strip().upper() not in exp_upper]
+    if len(filtrados) == len(existentes):
+        return
+    try:
+        with open(ARQUIVO_CUPONS_RECENTES, "w", encoding="utf-8") as f:
+            json.dump(filtrados, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        registrar_log(f"Erro ao limpar expirados de cupons_recentes.json: {e}")
+
+
 def salvar_memoria(memoria_dict):
     """Salva a memória com data de registro para manter rotatividade de cupons."""
     itens = list(memoria_dict.items())[-1000:]
@@ -537,7 +555,26 @@ def e_cupom_valido(codigo):
     return True
 
 
-def buscar_cupons_pelando(lojas_ativas):
+PADRAO_STATUS_EXPIRADO = re.compile(
+    r"\b(?:expirad[oa]s?|expirou|esgotad[oa]s?|esgotou|encerrad[oa]s?|encerrou|acabou|inativ[oa]s?|indispon[ií]vel|cupom\s+inv[aá]lido)\b",
+    re.IGNORECASE,
+)
+
+
+def elemento_esta_expirado(elemento):
+    """Verifica se um card HTML ou post está marcado como expirado ou esgotado."""
+    if not elemento:
+        return False
+    classes = " ".join(elemento.get("class", [])).lower()
+    if any(k in classes for k in ["expir", "disable", "inactive", "esgot", "ended", "sold-out", "unavailable"]):
+        return True
+    txt_full = elemento.get_text(" ", strip=True)
+    if PADRAO_STATUS_EXPIRADO.search(txt_full):
+        return True
+    return False
+
+
+def buscar_cupons_pelando(lojas_ativas, expirados_out=None):
     resultados = {loja: [] for loja in lojas_ativas}
 
     for loja in lojas_ativas:
@@ -550,6 +587,8 @@ def buscar_cupons_pelando(lojas_ativas):
             r = requests.get(url, headers=HEADERS, timeout=8)
             if r.status_code != 200:
                 continue
+            if not r.encoding or r.encoding.lower() == "iso-8859-1":
+                r.encoding = "utf-8"
             soup = BeautifulSoup(r.text, "html.parser")
 
             cards = soup.find_all(class_="store-coupons-v2__list")
@@ -560,6 +599,11 @@ def buscar_cupons_pelando(lojas_ativas):
                         continue
                     codigo = code_el.get_text(strip=True).upper()
                     if not e_cupom_valido(codigo):
+                        continue
+
+                    if elemento_esta_expirado(item):
+                        if expirados_out is not None:
+                            expirados_out.add(codigo)
                         continue
 
                     title_el = item.find("h3") or item.find(class_="card__title")
@@ -583,7 +627,7 @@ def buscar_cupons_pelando(lojas_ativas):
     return resultados
 
 
-def buscar_cupons_cuponomia(lojas_ativas):
+def buscar_cupons_cuponomia(lojas_ativas, expirados_out=None):
     resultados = {loja: [] for loja in lojas_ativas}
 
     for loja in lojas_ativas:
@@ -596,6 +640,8 @@ def buscar_cupons_cuponomia(lojas_ativas):
             r = requests.get(url, headers=HEADERS, timeout=8)
             if r.status_code != 200:
                 continue
+            if not r.encoding or r.encoding.lower() == "iso-8859-1":
+                r.encoding = "utf-8"
             soup = BeautifulSoup(r.text, "html.parser")
 
             for code_el in soup.find_all(class_="js-itemCode"):
@@ -604,6 +650,11 @@ def buscar_cupons_cuponomia(lojas_ativas):
                     continue
 
                 parent = code_el.find_parent("li") or code_el.find_parent("div")
+                if elemento_esta_expirado(parent):
+                    if expirados_out is not None:
+                        expirados_out.add(codigo)
+                    continue
+
                 title_el = parent.find(class_="item-title") if parent else None
                 detalhe = title_el.get_text(strip=True) if title_el else ""
                 detalhe = re.sub(r"\+\s*\d+.*cashback.*$", "", detalhe, flags=re.IGNORECASE)
@@ -619,7 +670,7 @@ def buscar_cupons_cuponomia(lojas_ativas):
     return resultados
 
 
-def buscar_cupons_meliuz(lojas_ativas):
+def buscar_cupons_meliuz(lojas_ativas, expirados_out=None):
     resultados = {loja: [] for loja in lojas_ativas}
 
     for loja in lojas_ativas:
@@ -632,6 +683,8 @@ def buscar_cupons_meliuz(lojas_ativas):
             r = requests.get(url, headers=HEADERS, timeout=8)
             if r.status_code != 200:
                 continue
+            if not r.encoding or r.encoding.lower() == "iso-8859-1":
+                r.encoding = "utf-8"
             soup = BeautifulSoup(r.text, "html.parser")
 
             for btn in soup.find_all(class_="code-btn__value"):
@@ -640,6 +693,11 @@ def buscar_cupons_meliuz(lojas_ativas):
                     continue
 
                 parent = btn.find_parent(class_=re.compile(r"offer|card", re.I)) or btn.find_parent("li")
+                if elemento_esta_expirado(parent):
+                    if expirados_out is not None:
+                        expirados_out.add(codigo)
+                    continue
+
                 title_el = parent.find(class_=re.compile(r"title", re.I)) if parent else None
                 detalhe = title_el.get_text(strip=True) if title_el else ""
 
@@ -654,7 +712,7 @@ def buscar_cupons_meliuz(lojas_ativas):
     return resultados
 
 
-def buscar_cupons_telegram(canais_ativos, lojas_ativas):
+def buscar_cupons_telegram(canais_ativos, lojas_ativas, expirados_out=None):
     resultados = {loja: [] for loja in lojas_ativas}
 
     for canal in canais_ativos:
@@ -662,6 +720,7 @@ def buscar_cupons_telegram(canais_ativos, lojas_ativas):
             r = requests.get(f"https://t.me/s/{canal}", headers=HEADERS, timeout=6)
             if r.status_code != 200:
                 continue
+            r.encoding = "utf-8"
             soup = BeautifulSoup(r.text, "html.parser")
             postagens = soup.find_all("div", class_="tgme_widget_message_text")
 
@@ -680,9 +739,16 @@ def buscar_cupons_telegram(canais_ativos, lojas_ativas):
                 if not loja_detectada:
                     continue
 
+                post_expirado = bool(PADRAO_STATUS_EXPIRADO.search(texto))
+
                 for match in PADRAO_CUPOM_TEXTO.finditer(texto):
                     codigo = match.group(1).upper()
                     if not e_cupom_valido(codigo):
+                        continue
+
+                    if post_expirado:
+                        if expirados_out is not None:
+                            expirados_out.add(codigo)
                         continue
 
                     linhas = [l.strip() for l in texto.split("\n") if l.strip()]
@@ -701,6 +767,28 @@ def buscar_cupons_telegram(canais_ativos, lojas_ativas):
             print(f"Erro canal @{canal}: {e}")
 
     return resultados
+
+
+def coletar_cupons_ativos(lojas_ativas, canais_ativos):
+    """Coleta cupons das 4 fontes e descarta qualquer código marcado como expirado/esgotado."""
+    expirados = set()
+    coletas = [
+        buscar_cupons_pelando(lojas_ativas, expirados_out=expirados),
+        buscar_cupons_cuponomia(lojas_ativas, expirados_out=expirados),
+        buscar_cupons_meliuz(lojas_ativas, expirados_out=expirados),
+        buscar_cupons_telegram(canais_ativos, lojas_ativas, expirados_out=expirados),
+    ]
+    if expirados:
+        registrar_log(f"🚫 {len(expirados)} cupons expirados/esgotados descartados automaticamente.")
+        remover_cupons_expirados_recentes(expirados)
+
+    # Filtra cruzado: se uma fonte marcou como expirado, remove de todas as outras fontes também
+    for col in coletas:
+        for loja in lojas_ativas:
+            if loja in col and expirados:
+                col[loja] = [item for item in col[loja] if item.get("codigo", "").upper() not in expirados]
+
+    return coletas
 
 
 def formatar_tabela_loja(nome_loja, emoji_loja, cupons):
@@ -761,12 +849,7 @@ def _executar_varredura_interna(ignorar_horario=False, chat_resposta=None):
         print("Nenhuma loja ativa para busca.")
         return
 
-    coletas = [
-        buscar_cupons_pelando(lojas_ativas),
-        buscar_cupons_cuponomia(lojas_ativas),
-        buscar_cupons_meliuz(lojas_ativas),
-        buscar_cupons_telegram(canais_ativos, lojas_ativas),
-    ]
+    coletas = coletar_cupons_ativos(lojas_ativas, canais_ativos)
 
     novos_por_loja = {loja: {} for loja in lojas_ativas}
     cupons_para_salvar = []
@@ -932,12 +1015,7 @@ def reenviar_cupons_loja(nome_loja, destino_chat_id, postar_no_canal=False, forc
     if not cupons_loja or forcar_busca:
         registrar_log(f"Buscando cupons ao vivo para {nome_loja}...")
         canais_ativos = config.get("canais_ativos", [])
-        coletas = [
-            buscar_cupons_pelando([nome_loja]),
-            buscar_cupons_cuponomia([nome_loja]),
-            buscar_cupons_meliuz([nome_loja]),
-            buscar_cupons_telegram(canais_ativos, [nome_loja]),
-        ]
+        coletas = coletar_cupons_ativos([nome_loja], canais_ativos)
         novos_salvar = []
         agora_iso = datetime.now(timezone.utc).isoformat()
         for col in coletas:
