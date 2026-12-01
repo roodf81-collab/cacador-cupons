@@ -315,30 +315,73 @@ def tentar_executar_comando_rapido(texto, config, target_chat_id=None):
         cupons.salvar_memoria({})
         return "🧹 <b>Histórico de cupons limpo com sucesso!</b>\nTodos os cupons válidos voltarão a ser enviados."
 
-    # 5. Listar cupons recentes: "liste os cupons de hoje", "quais cupons do mercado livre foram enviados hoje"
-    m_listar = re.search(
-        r"^(?:por\s+favor\s+)?(?:list(?:e|ar)|quais|ver|mostr(?:e|ar))\s+(?:todos\s+os\s+)?cupons(?:\s+(?:do|da|de|no|na))?\s*(shopee|ml|mercado\s*livre|amazon|aliexpress|ali)?",
-        texto_lower,
+    # 5. Reenviar cupons do dia de hoje (Mercado Livre, Shopee, etc.)
+    padrao_reenviar = re.compile(
+        r"(?:por\s+favor\s+)?(?:re[\s\-]?envi(?:e|ar?|a)|mand(?:e|ar?|a)|mostr(?:e|ar?)|busqu?e?|list(?:e|ar?)|ver|quais)\s+(?:todos\s+os\s+|os\s+|as\s+)?cupons",
+        re.IGNORECASE,
     )
-    if m_listar:
-        termo_loja = m_listar.group(1)
-        loja_alvo = cupons.normalizar_nome_loja(termo_loja) if termo_loja else None
-        recentes = cupons.carregar_cupons_recentes()
-        if loja_alvo:
-            recentes = [c for c in recentes if c.get("loja") == loja_alvo]
+    if padrao_reenviar.search(texto_lower) or any(
+        texto_lower.startswith(x) for x in ["cupons ", "cupom ", "reenviar", "reenvie "]
+    ):
+        loja = None
+        if any(k in texto_lower for k in ["mercado livre", "mercadolivre", "ml", "meli"]):
+            loja = "Mercado Livre"
+        elif any(k in texto_lower for k in ["shopee", "shp", "shoppe"]):
+            loja = "Shopee"
+        elif any(k in texto_lower for k in ["aliexpress", "ali express", "ali", "aliex"]):
+            loja = "AliExpress"
+        elif any(k in texto_lower for k in ["amazon", "amz", "amzn"]):
+            loja = "Amazon"
+        elif any(k in texto_lower for k in ["todas", "geral", "tudo", "todas as lojas"]):
+            loja = "Todas"
 
-        if not recentes:
-            loja_str = f" da <b>{loja_alvo}</b>" if loja_alvo else ""
-            return f"ℹ️ Nenhum cupom{loja_str} foi registrado hoje ainda. Envie <i>'busca cupons agora'</i> para forçar uma nova varredura!"
+        if loja is None and ("todos os cupons" in texto_lower or "todas as lojas" in texto_lower or "todos cupons" in texto_lower):
+            loja = "Todas"
 
-        linhas = [f"🎟️ <b>Cupons recentes{f' - {loja_alvo}' if loja_alvo else ''} ({len(recentes[-12:])}):</b>\n"]
-        for c in recentes[-12:]:
-            loja_nome = c.get("loja", "")
-            cod = c.get("codigo", "")
-            desc = c.get("descricao", "")
-            linhas.append(f"• <b>[{loja_nome}]</b> <code>{cod}</code> {f'— <i>{desc}</i>' if desc else ''}")
-        linhas.append("\n<i>Toque no código para copiar! Para abrir diretamente com desconto, veja o canal Meus Cupons.</i>")
-        return "\n".join(linhas)
+        enviar_ao_canal = any(
+            w in texto_lower
+            for w in [
+                "no canal",
+                "pro canal",
+                "para o canal",
+                "ao canal",
+                "lá no canal",
+                "la no canal",
+            ]
+        )
+
+        if loja:
+            threading.Thread(
+                target=cupons.reenviar_cupons_loja,
+                args=(loja, target_chat_id),
+                kwargs={"postar_no_canal": enviar_ao_canal, "forcar_busca": False},
+                daemon=True,
+            ).start()
+            aviso_canal = " e postando no canal Meus Cupons" if enviar_ao_canal else ""
+            return (
+                f"🔍 <b>Separando e formatando todos os cupons de hoje do {loja}{aviso_canal}...</b>\n"
+                f"Já estou enviando aqui na conversa prontos para você copiar com um toque!"
+            )
+        else:
+            botoes = [
+                [
+                    {"text": "💛 Mercado Livre", "callback_data": "reenviar_ml"},
+                    {"text": "🧡 Shopee", "callback_data": "reenviar_shopee"},
+                ],
+                [
+                    {"text": "🔴 AliExpress", "callback_data": "reenviar_aliexpress"},
+                    {"text": "📦 Amazon", "callback_data": "reenviar_amazon"},
+                ],
+                [
+                    {"text": "📋 Todas as Lojas de Hoje", "callback_data": "reenviar_todas"},
+                ],
+            ]
+            cupons.enviar_telegram(
+                target_chat_id,
+                "📋 <b>Escolha a loja para receber todos os cupons formatados de hoje:</b>\n<i>Toque na loja desejada para listar agora:</i>",
+                botoes=botoes,
+            )
+            return ""
 
     return None
 
@@ -369,6 +412,24 @@ def executar_acoes_ia(texto, config, target_chat_id=None):
                 config["lojas_ativas"].remove(loja)
                 modificou_config = True
                 registrar_log(f"Ação da IA executada: Desativou loja {loja}")
+
+        elif comando in ["REENVIAR_CUPONS", "REENVIAR"]:
+            loja = cupons.normalizar_nome_loja(param) or param or "Todas"
+            threading.Thread(
+                target=cupons.reenviar_cupons_loja,
+                args=(loja, target_chat_id),
+                kwargs={"postar_no_canal": False, "forcar_busca": False},
+                daemon=True,
+            ).start()
+
+        elif comando in ["REENVIAR_CUPONS_CANAL", "REENVIAR_CANAL"]:
+            loja = cupons.normalizar_nome_loja(param) or param or "Todas"
+            threading.Thread(
+                target=cupons.reenviar_cupons_loja,
+                args=(loja, target_chat_id),
+                kwargs={"postar_no_canal": True, "forcar_busca": False},
+                daemon=True,
+            ).start()
 
         elif comando in ["BUSCAR_CUPONS", "VARREDURA", "BUSCAR"]:
             registrar_log("Ação da IA executada: Iniciando varredura manual (ignora horário noturno)")
@@ -446,11 +507,14 @@ def consultar_ia(pergunta, config):
         "Quando o Rodrigo pedir qualquer alteração ou ação no sistema, você DEVE incluir a tag correspondente na sua resposta para o sistema executar de verdade:\n"
         "• Para ativar loja: [ACAO: ATIVAR_LOJA: NomeDaLoja]\n"
         "• Para desativar loja: [ACAO: DESATIVAR_LOJA: NomeDaLoja]\n"
+        "• Para reenviar todos os cupons de hoje formatados para cópia: [ACAO: REENVIAR_CUPONS: NomeDaLoja]\n"
+        "• Para reenviar também no canal: [ACAO: REENVIAR_CUPONS_CANAL: NomeDaLoja]\n"
         "• Para buscar cupons agora: [ACAO: BUSCAR_CUPONS]\n"
         "• Para limpar histórico de cupons: [ACAO: LIMPAR_HISTORICO]\n"
         "• Para adicionar canal: [ACAO: ADICIONAR_CANAL: nome_do_canal]\n"
         "• Para remover canal: [ACAO: REMOVER_CANAL: nome_do_canal]\n\n"
         "Exemplos:\n"
+        "- Se ele disser 'reenvie os cupons do mercado livre de hoje': você responde '[ACAO: REENVIAR_CUPONS: Mercado Livre] Perfeito, Rodrigo! Já estou separando e enviando todos os cupons de hoje do Mercado Livre formatados prontos para copiar.'\n"
         "- Se ele disser 'desativa a shopee': você responde '[ACAO: DESATIVAR_LOJA: Shopee] Pronto, Rodrigo! Desativei a Shopee das buscas de cupons.'\n"
         "- Se ele disser 'ativa a amazon e faz uma busca': você responde '[ACAO: ATIVAR_LOJA: Amazon] [ACAO: BUSCAR_CUPONS] Perfeito! Ativei a Amazon e acabei de disparar uma nova varredura de cupons.'\n"
         "- Se ele apenas perguntar algo sobre compras ou cupons: responda normalmente sem tags de ação.\n"
@@ -522,6 +586,59 @@ def consultar_ia(pergunta, config):
 
 def processar_update_ao_vivo(u, default_chat_id, config):
     """Processa eventos do Telegram em tempo real (sub-segundo)."""
+    # 0. Processamento de cliques em botões interativos (Callback Query)
+    cq = u.get("callback_query")
+    if cq:
+        cq_id = cq.get("id")
+        cq_data = cq.get("data", "")
+        cq_from = cq.get("from", {}).get("id")
+        token = cupons.BOT_TOKEN
+
+        if token and cq_id:
+            try:
+                requests.post(
+                    f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+                    json={"callback_query_id": cq_id, "text": "Processando..."},
+                    timeout=5,
+                )
+            except Exception:
+                pass
+
+        if cq_data.startswith("postar_canal_"):
+            slug = cq_data.replace("postar_canal_", "")
+            loja = cupons.normalizar_nome_loja(slug) or slug
+            canal_id = config.get("canal_cupons_id")
+            if canal_id:
+                threading.Thread(
+                    target=cupons.reenviar_cupons_loja,
+                    args=(loja, canal_id),
+                    daemon=True,
+                ).start()
+                cupons.enviar_telegram(
+                    cq_from,
+                    f"📢 <b>Pronto!</b> Os cupons de hoje do <b>{loja}</b> estão sendo publicados no canal <b>Meus Cupons</b>! ✅",
+                )
+            else:
+                cupons.enviar_telegram(cq_from, "⚠️ O canal de cupons ainda não foi configurado.")
+
+        elif cq_data.startswith("reenviar_"):
+            slug = cq_data.replace("reenviar_", "")
+            if slug in ["todas", "geral", "tudo"]:
+                threading.Thread(
+                    target=cupons.reenviar_cupons_loja,
+                    args=("Todas", cq_from),
+                    daemon=True,
+                ).start()
+                cupons.enviar_telegram(cq_from, "🔍 <b>Separando e formatando cupons de todas as lojas ativas...</b>")
+            else:
+                loja = cupons.normalizar_nome_loja(slug) or slug
+                threading.Thread(
+                    target=cupons.reenviar_cupons_loja,
+                    args=(loja, cq_from),
+                    daemon=True,
+                ).start()
+                cupons.enviar_telegram(cq_from, f"🔍 <b>Separando e formatando cupons de hoje do {loja}...</b>")
+        return
     # 1. Detecção automática de Canal de Cupons
     mcm = u.get("my_chat_member")
     if mcm and mcm.get("chat", {}).get("type") == "channel":
@@ -601,6 +718,14 @@ def processar_update_ao_vivo(u, default_chat_id, config):
             "Estou online 24h! Envie um comando ou converse comigo:\n\n"
             "💬 <b>CONVERSAR COM A IA:</b>\n"
             "• Basta me enviar qualquer pergunta ou mensagem diretamente!\n\n"
+            "📋 <b>REENVIAR CUPONS DE HOJE:</b>\n"
+            "• <code>/reenviar ml</code> - Todos cupons de hoje do Mercado Livre\n"
+            "• <code>/reenviar shopee</code> - Todos cupons da Shopee\n"
+            "• <code>/reenviar aliexpress</code> - Todos cupons do AliExpress\n"
+            "• <code>/reenviar amazon</code> - Todos cupons da Amazon\n"
+            "• <code>/reenviar todas</code> - Todos os cupons de todas as lojas\n"
+            "• <code>/reenviar</code> - Menu com botões para escolher a loja\n"
+            "• Ou diga: <i>'reenvie todos os cupons do Mercado Livre de hoje'</i>\n\n"
             "📊 <b>CONSULTA:</b>\n"
             "• <code>/status</code> - Lojas e canais ativos no momento\n\n"
             "🏬 <b>ATIVAR / DESATIVAR LOJAS:</b>\n"
@@ -738,6 +863,46 @@ def processar_update_ao_vivo(u, default_chat_id, config):
             target_chat_id,
             "🧹 <b>Histórico de cupons limpo!</b>\nTodos os cupons válidos disponíveis serão reenviados no canal.",
         )
+
+    elif cmd_puro in ["reenviar", "cupons", "cupom", "hoje"]:
+        enviar_ao_canal = "canal" in parametro.lower()
+        loja_param = parametro.replace("canal", "").strip()
+        loja = cupons.normalizar_nome_loja(loja_param) if loja_param else None
+
+        if not loja and not loja_param:
+            botoes = [
+                [
+                    {"text": "💛 Mercado Livre", "callback_data": "reenviar_ml"},
+                    {"text": "🧡 Shopee", "callback_data": "reenviar_shopee"},
+                ],
+                [
+                    {"text": "🔴 AliExpress", "callback_data": "reenviar_aliexpress"},
+                    {"text": "📦 Amazon", "callback_data": "reenviar_amazon"},
+                ],
+                [
+                    {"text": "📋 Todas as Lojas de Hoje", "callback_data": "reenviar_todas"},
+                ],
+            ]
+            cupons.enviar_telegram(
+                target_chat_id,
+                "📋 <b>ESCOLHA A LOJA PARA REENVIAR OS CUPONS DE HOJE:</b>\n"
+                "<i>Toque na loja desejada para receber os cupons formatados para cópia rápida:</i>",
+                botoes=botoes,
+            )
+        else:
+            loja_alvo = loja or loja_param
+            aviso_canal = " e no canal Meus Cupons" if enviar_ao_canal else ""
+            cupons.enviar_telegram(
+                target_chat_id,
+                f"🔍 <b>Separando todos os cupons de hoje do {loja_alvo}{aviso_canal}...</b>\n"
+                f"Já estou enviando formatados para você copiar com um toque!",
+            )
+            threading.Thread(
+                target=cupons.reenviar_cupons_loja,
+                args=(loja_alvo, target_chat_id),
+                kwargs={"postar_no_canal": enviar_ao_canal, "forcar_busca": False},
+                daemon=True,
+            ).start()
 
     elif cmd_puro in ["buscar", "varrer"]:
         cupons.enviar_telegram(target_chat_id, "🔍 <b>Iniciando varredura imediata de cupons...</b>\nBuscando em todos os parceiros. Já te aviso aqui assim que terminar.")

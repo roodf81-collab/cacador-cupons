@@ -265,15 +265,19 @@ def enviar_telegram(chat_id, texto, botoes=None, silencioso=False):
 
 def normalizar_nome_loja(texto):
     """Converte termos informais para o nome oficial da loja."""
-    t = texto.strip().lower()
+    if not texto:
+        return None
+    t = str(texto).strip().lower()
     if t in ["ml", "mercado livre", "mercadolivre", "meli"]:
         return "Mercado Livre"
-    if t in ["shopee", "shope", "shoppe"]:
+    if t in ["shopee", "shope", "shoppe", "shp"]:
         return "Shopee"
-    if t in ["ali", "aliexpress", "ali express"]:
+    if t in ["ali", "aliexpress", "ali express", "aliex"]:
         return "AliExpress"
-    if t in ["amazon", "amz"]:
+    if t in ["amazon", "amz", "amzn"]:
         return "Amazon"
+    if t in ["todas", "geral", "tudo", "todas as lojas"]:
+        return "Todas"
     return None
 
 
@@ -858,6 +862,149 @@ def _executar_varredura_interna(ignorar_horario=False, chat_resposta=None):
             f"🎉 <b>Varredura concluída!</b>\n"
             f"Encontrei <b>{total_novos} novos cupons</b> e acabei de publicar todos no canal!"
         )
+
+
+def reenviar_cupons_loja(nome_loja, destino_chat_id, postar_no_canal=False, forcar_busca=False):
+    """
+    Recupera e reenvia todos os cupons do dia de hoje (ou das últimas 24h) de uma loja,
+    já perfeitamente formatados com código monoespaçado (toque para copiar) e botões de ação.
+    Se postar_no_canal=True, além do chat de destino, também publica no canal_cupons_id.
+    """
+    config = carregar_config()
+    canal_cupons_id = config.get("canal_cupons_id")
+
+    # Se for "Todas", processa todas as lojas ativas
+    if not nome_loja or str(nome_loja).strip().lower() in ["todas", "geral", "todas as lojas", "tudo"]:
+        lojas = config.get("lojas_ativas", list(INFO_LOJAS.keys()))
+        total_geral = 0
+        for l in lojas:
+            total_geral += reenviar_cupons_loja(
+                l, destino_chat_id, postar_no_canal=postar_no_canal, forcar_busca=forcar_busca
+            )
+        return total_geral
+
+    info = INFO_LOJAS.get(nome_loja)
+    if not info:
+        nome_norm = normalizar_nome_loja(nome_loja)
+        if nome_norm:
+            nome_loja = nome_norm
+            info = INFO_LOJAS.get(nome_loja)
+
+    if not info:
+        enviar_telegram(destino_chat_id, f"⚠️ Loja <b>{html.escape(str(nome_loja))}</b> não reconhecida.")
+        return 0
+
+    emoji = info.get("emoji", "🏷️")
+    url_btn = info.get("url_botao")
+    txt_btn = info.get("texto_botao", f"🛍️ Abrir {nome_loja}")
+
+    fuso_brasil = timezone(timedelta(hours=-3))
+    agora_br = datetime.now(fuso_brasil)
+    hoje_str = agora_br.strftime("%Y-%m-%d")
+    horario_envio = agora_br.strftime("%d/%m/%Y às %H:%M")
+
+    # 1. Filtra cupons recentes de hoje / últimas 24h
+    recentes = carregar_cupons_recentes()
+    cupons_loja = []
+    codigos_vistos = set()
+
+    for c in reversed(recentes):
+        if c.get("loja") == nome_loja:
+            cod = c.get("codigo", "").strip().upper()
+            if cod and cod not in codigos_vistos:
+                data_item = c.get("data")
+                incluir = False
+                try:
+                    dt = datetime.fromisoformat(data_item)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    dt_br = dt.astimezone(fuso_brasil)
+                    if dt_br.strftime("%Y-%m-%d") == hoje_str or (agora_br - dt_br).total_seconds() <= 86400:
+                        incluir = True
+                except Exception:
+                    incluir = True
+
+                if incluir:
+                    cupons_loja.append(c)
+                    codigos_vistos.add(cod)
+
+    # 2. Se não encontrou no histórico recente ou forçou busca, realiza varredura imediata direcionada para essa loja
+    if not cupons_loja or forcar_busca:
+        registrar_log(f"Buscando cupons ao vivo para {nome_loja}...")
+        canais_ativos = config.get("canais_ativos", [])
+        coletas = [
+            buscar_cupons_pelando([nome_loja]),
+            buscar_cupons_cuponomia([nome_loja]),
+            buscar_cupons_meliuz([nome_loja]),
+            buscar_cupons_telegram(canais_ativos, [nome_loja]),
+        ]
+        novos_salvar = []
+        agora_iso = datetime.now(timezone.utc).isoformat()
+        for col in coletas:
+            for item in col.get(nome_loja, []):
+                cod = item.get("codigo", "").strip().upper()
+                if cod and cod not in codigos_vistos:
+                    codigos_vistos.add(cod)
+                    item_salvar = {
+                        "codigo": cod,
+                        "loja": nome_loja,
+                        "descricao": item.get("descricao", ""),
+                        "origem": item.get("origem", ""),
+                        "data": agora_iso,
+                    }
+                    cupons_loja.append(item_salvar)
+                    novos_salvar.append(item_salvar)
+
+        if novos_salvar:
+            salvar_cupons_recentes(novos_salvar)
+
+    if not cupons_loja:
+        botoes = [[{"text": txt_btn, "url": url_btn}]] if url_btn else None
+        enviar_telegram(
+            destino_chat_id,
+            f"ℹ️ Não encontrei cupons registrados hoje para <b>{nome_loja}</b> nas fontes parceiras no momento.\n"
+            f"Você pode conferir a página oficial de cupons clicando no botão abaixo:",
+            botoes=botoes,
+        )
+        return 0
+
+    # 3. Envia os cupons formatados em lotes de 8 para não exceder limites do Telegram
+    TAMANHO_LOTE = 8
+    total_lotes = (len(cupons_loja) + TAMANHO_LOTE - 1) // TAMANHO_LOTE
+    slug_loja = nome_loja.lower().replace(" ", "")
+
+    for idx in range(0, len(cupons_loja), TAMANHO_LOTE):
+        lote = cupons_loja[idx:idx + TAMANHO_LOTE]
+        num_lote = idx // TAMANHO_LOTE + 1
+        parte_str = f" ({num_lote}/{total_lotes})" if total_lotes > 1 else ""
+
+        tabela = formatar_tabela_loja(f"{nome_loja}{parte_str}", emoji, lote)
+        msg = (
+            f"📋 <b>CUPONS DE HOJE — {nome_loja.upper()} {emoji}</b>{parte_str}\n"
+            f"<i>Encontrados {len(cupons_loja)} cupons. Toque no código para copiar!</i>\n\n"
+            f"{tabela}\n"
+            f"⏱️ <i>Atualizado em: {horario_envio}</i>"
+        )
+
+        botoes_chat = []
+        linha_chat = []
+        if url_btn:
+            linha_chat.append({"text": txt_btn, "url": url_btn})
+        if canal_cupons_id and str(destino_chat_id) != str(canal_cupons_id):
+            linha_chat.append({"text": "📢 Postar no Canal", "callback_data": f"postar_canal_{slug_loja}"})
+        if linha_chat:
+            botoes_chat.append(linha_chat)
+
+        enviar_telegram(destino_chat_id, msg, botoes=botoes_chat)
+
+        # Se solicitado para postar no canal também
+        if postar_no_canal and canal_cupons_id and str(destino_chat_id) != str(canal_cupons_id):
+            botoes_canal = [[{"text": txt_btn, "url": url_btn}]] if url_btn else None
+            enviar_telegram(canal_cupons_id, msg, botoes=botoes_canal)
+
+        time.sleep(0.4)
+
+    return len(cupons_loja)
 
 
 if __name__ == "__main__":
